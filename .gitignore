@@ -1,0 +1,61 @@
+# --- Security / Keys (CRITICAL) ---
+# Ignore the specific folder containing your RSA keys
+scripts/jwt-keys/
+
+# Ignore key files globally (just in case they are moved)
+*.pem
+*.key
+*.pub
+*.p12
+
+# --- Environment Variables ---
+# Never push secrets or API keys
+.env
+.env.*
+*.secret
+secrets.yaml
+secrets.yml
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Distribution / packaging
+dist/
+build/
+*.egg-info/
+.eggs/
+
+# --- Virtual Environments ---
+venv/
+env/
+.venv/
+venv*/
+
+# --- IDE / Editor Settings ---
+# VS Code
+.vscode/
+*.code-workspace
+
+# PyCharm / IntelliJ
+.idea/
+
+# --- Operating System Files ---
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+.DS_Store
+
+# --- Kubernetes ---
+# Ignore local testing logs or generated YAMLs
+*.log
+# If you have a specific folder for temp k8s output:
+# k8s-debug/
+
+# --- Logs ---
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*

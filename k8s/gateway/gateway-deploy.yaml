@@ -19,7 +19,7 @@ spec:
     spec:
       containers:
       - name: gateway
-        image: your-dockerhub/gateway:v2.0
+        image: nishanthr23/agent_gateway:v2
         imagePullPolicy: Always
         ports:
         - containerPort: 8080
@@ -54,3 +54,4 @@ spec:
             port: 8080
           initialDelaySeconds: 5
           periodSeconds: 5
+

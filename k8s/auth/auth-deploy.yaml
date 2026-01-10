@@ -26,7 +26,7 @@ spec:
     spec:
       containers:
       - name: auth
-        image: your-dockerhub/auth:v2.1
+        image: nishanthr23/agent_auth:v2
         imagePullPolicy: Always
         ports:
         - containerPort: 5000
@@ -110,4 +110,4 @@ spec:
       - name: jwt-keys
         secret:
           secretName: jwt-keys
-          defaultMode: 0400  # Read-only for owner
+          defaultMode: 0444  

@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: auth  #  Service name
+  namespace: ai-agents
+spec:
+  selector:
+    app: auth # 
+  ports:
+    - protocol: TCP
+      port: 5000       # Port the Service exposes
+      targetPort: 5000 # Port the Container is listening on

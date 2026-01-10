@@ -249,6 +249,7 @@ def validate_email(email: str) -> bool:
 
 # API Endpoints
 @app.route('/health', methods=['GET'])
+@limiter.exempt
 def health_check():
     """Health check with database connectivity test"""
     try:
@@ -264,6 +265,7 @@ def health_check():
 
 
 @app.route('/ready', methods=['GET'])
+@limiter.exempt
 def readiness_check():
     """Readiness check"""
     return jsonify({'status': 'ready'}), 200

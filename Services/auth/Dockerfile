@@ -18,8 +18,7 @@ WORKDIR /app
 RUN mkdir -p /app/keys && chown authuser:authuser /app/keys
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-
+RUN pip install --default-timeout=100 --no-cache-dir -r requirements.txt
 COPY . .
 RUN chown -R authuser:authuser /app
 
