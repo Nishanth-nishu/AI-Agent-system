@@ -158,12 +158,21 @@ def get_db():
 
 # MinIO Client
 def get_minio_client():
-    """Get MinIO client"""
+    """
+    Get MinIO client
+    
+    Security Note:
+    - secure=False is acceptable for internal cluster communication
+    - For production, enable TLS with certificates:
+      secure=True, cert_check=True
+    """
+    use_ssl = os.getenv('MINIO_USE_SSL', 'false').lower() == 'true'
+    
     return Minio(
         MINIO_ENDPOINT,
         access_key=MINIO_ACCESS_KEY,
         secret_key=MINIO_SECRET_KEY,
-        secure=False  # Set to True in production with TLS
+        secure=use_ssl  # Can be enabled via environment variable
     )
 
 # RabbitMQ Connection
@@ -238,9 +247,31 @@ async def metrics():
         media_type='text/plain; charset=utf-8'
     )
 
+# RabbitMQ Connection Pool (Global)
+rabbitmq_connection = None
+rabbitmq_channel = None
+
+def get_rabbitmq_channel():
+    """Get RabbitMQ channel from persistent connection"""
+    global rabbitmq_connection, rabbitmq_channel
+    
+    if rabbitmq_connection is None or rabbitmq_connection.is_closed:
+        rabbitmq_connection = get_rabbitmq_connection()
+        rabbitmq_channel = rabbitmq_connection.channel()
+        
+        # Declare exchange once
+        rabbitmq_channel.exchange_declare(
+            exchange='task.exchange',
+            exchange_type='topic',
+            durable=True
+        )
+        logger.info("✅ RabbitMQ connection established")
+    
+    return rabbitmq_channel
+
 # Task Endpoints
 @app.post('/api/v1/tasks', response_model=TaskResponse, status_code=201)
-async def create_task(
+def create_task(
     user_email: str = Form(...),
     repo_url: Optional[str] = Form(None),
     repo_type: str = Form("github"),
@@ -253,6 +284,12 @@ async def create_task(
     Supports:
     - GitHub/GitLab URL
     - Direct ZIP upload
+    
+    NOTE: This is a SYNC function (not async) because it uses:
+    - Blocking DB operations (psycopg2)
+    - Blocking MinIO operations
+    - Blocking RabbitMQ operations
+    FastAPI will run this in a thread pool automatically
     """
     try:
         task_id = uuid.uuid4()
@@ -266,18 +303,18 @@ async def create_task(
                     detail="File required for zip_upload"
                 )
             
-            # Upload to MinIO
+            # Upload to MinIO (BLOCKING)
             minio = get_minio_client()
             
             # Ensure bucket exists
             if not minio.bucket_exists(MINIO_BUCKET):
                 minio.make_bucket(MINIO_BUCKET)
             
-            # Read file content
-            content = await file.read()
+            # Read file content (BLOCKING)
+            content = file.file.read()  # Changed from await file.read()
             content_stream = io.BytesIO(content)
             
-            # Upload to MinIO
+            # Upload to MinIO (BLOCKING)
             object_name = f"repos/{task_id}/{file.filename}"
             minio.put_object(
                 MINIO_BUCKET,
@@ -297,7 +334,7 @@ async def create_task(
                     detail="repo_url required for git repositories"
                 )
         
-        # Create task
+        # Create task (BLOCKING DB)
         task = Task(
             id=task_id,
             user_email=user_email,
@@ -311,17 +348,9 @@ async def create_task(
         db.commit()
         db.refresh(task)
         
-        # Publish to RabbitMQ
+        # Publish to RabbitMQ (BLOCKING) - Use persistent channel
         try:
-            connection = get_rabbitmq_connection()
-            channel = connection.channel()
-            
-            # Declare exchange
-            channel.exchange_declare(
-                exchange='task.exchange',
-                exchange_type='topic',
-                durable=True
-            )
+            channel = get_rabbitmq_channel()
             
             # Publish message
             message = {
@@ -343,7 +372,6 @@ async def create_task(
                 )
             )
             
-            connection.close()
             logger.info(f"Published task {task.id} to RabbitMQ")
             
             # Update task status
@@ -355,6 +383,11 @@ async def create_task(
             task.status = TaskStatus.FAILED
             task.error_message = f"Failed to queue task: {str(e)}"
             db.commit()
+            
+            # Try to reconnect RabbitMQ
+            global rabbitmq_connection, rabbitmq_channel
+            rabbitmq_connection = None
+            rabbitmq_channel = None
         
         task_requests.labels(operation='create', status='success').inc()
         active_tasks.labels(status=task.status.value).inc()
@@ -370,8 +403,8 @@ async def create_task(
         )
 
 @app.get('/api/v1/tasks/{task_id}', response_model=TaskResponse)
-async def get_task(task_id: str, db: Session = Depends(get_db)):
-    """Get task by ID"""
+def get_task(task_id: str, db: Session = Depends(get_db)):
+    """Get task by ID (SYNC - blocking DB call)"""
     try:
         task = db.query(Task).filter(Task.id == uuid.UUID(task_id)).first()
         
@@ -390,14 +423,14 @@ async def get_task(task_id: str, db: Session = Depends(get_db)):
         )
 
 @app.get('/api/v1/tasks', response_model=List[TaskResponse])
-async def list_tasks(
+def list_tasks(
     user_email: Optional[str] = None,
     status: Optional[TaskStatus] = None,
     limit: int = 50,
     offset: int = 0,
     db: Session = Depends(get_db)
 ):
-    """List tasks with optional filters"""
+    """List tasks with optional filters (SYNC - blocking DB call)"""
     query = db.query(Task)
     
     if user_email:
@@ -411,8 +444,8 @@ async def list_tasks(
     return [TaskResponse(**task.to_dict()) for task in tasks]
 
 @app.delete('/api/v1/tasks/{task_id}')
-async def cancel_task(task_id: str, db: Session = Depends(get_db)):
-    """Cancel a task"""
+def cancel_task(task_id: str, db: Session = Depends(get_db)):
+    """Cancel a task (SYNC - blocking DB call)"""
     try:
         task = db.query(Task).filter(Task.id == uuid.UUID(task_id)).first()
         
@@ -453,17 +486,37 @@ async def startup_event():
         minio = get_minio_client()
         if not minio.bucket_exists(MINIO_BUCKET):
             minio.make_bucket(MINIO_BUCKET)
-            logger.info(f"Created MinIO bucket: {MINIO_BUCKET}")
+            logger.info(f"✅ Created MinIO bucket: {MINIO_BUCKET}")
+        else:
+            logger.info(f"✅ MinIO bucket exists: {MINIO_BUCKET}")
     except Exception as e:
-        logger.error(f"Failed to create MinIO bucket: {e}")
+        logger.error(f"❌ Failed to create MinIO bucket: {e}")
     
-    # Test RabbitMQ connection
+    # Initialize RabbitMQ connection (persistent)
     try:
-        connection = get_rabbitmq_connection()
-        connection.close()
-        logger.info("RabbitMQ connection successful")
+        channel = get_rabbitmq_channel()
+        logger.info("✅ RabbitMQ connection initialized")
     except Exception as e:
-        logger.error(f"RabbitMQ connection failed: {e}")
+        logger.error(f"❌ RabbitMQ connection failed: {e}")
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    """Cleanup on shutdown"""
+    global rabbitmq_connection, rabbitmq_channel
+    
+    if rabbitmq_channel:
+        try:
+            rabbitmq_channel.close()
+            logger.info("✅ RabbitMQ channel closed")
+        except:
+            pass
+    
+    if rabbitmq_connection:
+        try:
+            rabbitmq_connection.close()
+            logger.info("✅ RabbitMQ connection closed")
+        except:
+            pass
 
 if __name__ == '__main__':
     import uvicorn

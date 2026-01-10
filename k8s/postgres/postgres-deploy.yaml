@@ -34,9 +34,19 @@ spec:
             configMapKeyRef:
               name: postgres-config
               key: DATABASE_NAME
+        - name: PGDATA
+          value: /var/lib/postgresql/data/pgdata  # IMPORTANT: Subdirectory
         volumeMounts:
         - name: postgres-data
           mountPath: /var/lib/postgresql/data
+        resources:
+          requests:
+            memory: "256Mi"
+            cpu: "100m"
+          limits:
+            memory: "512Mi"
+            cpu: "500m"
       volumes:
       - name: postgres-data
-        emptyDir: {} # Use PVC in production
+        persistentVolumeClaim:
+          claimName: postgres-auth-pvc  # ✅ CHANGED from emptyDir

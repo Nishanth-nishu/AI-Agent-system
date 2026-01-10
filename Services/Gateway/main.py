@@ -28,6 +28,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.backends import default_backend
 import logging
 import asyncio
+from functools import partial
 
 # Logging
 logging.basicConfig(
@@ -175,7 +176,23 @@ class PublicKeyCache:
 
 public_key_cache = PublicKeyCache()
 
-
+def publish_message_blocking(task):
+    connection = get_rabbitmq_connection()
+    channel = connection.channel()
+    channel.exchange_declare(exchange='task.exchange', exchange_type='topic', durable=True)
+    
+    message = {
+        'task_id': str(task.id),
+        # ... rest of your message fields ...
+    }
+    
+    channel.basic_publish(
+        exchange='task.exchange',
+        routing_key='task.created',
+        body=json.dumps(message),
+        properties=pika.BasicProperties(delivery_mode=2, content_type='application/json')
+    )
+    connection.close()
 # Pydantic Models
 class UserCredentials(BaseModel):
     email: EmailStr

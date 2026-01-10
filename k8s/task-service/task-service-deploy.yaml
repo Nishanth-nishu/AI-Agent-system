@@ -1,66 +1,38 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: task-service
+  name: postgres-tasks
   namespace: ai-agents
 spec:
-  replicas: 2
+  replicas: 1
   selector:
     matchLabels:
-      app: task-service
+      app: postgres-tasks
   template:
     metadata:
       labels:
-        app: task-service
-      annotations:
-        prometheus.io/scrape: "true"
-        prometheus.io/port: "8081"
-        prometheus.io/path: "/metrics"
+        app: postgres-tasks
     spec:
       containers:
-      - name: task-service
-        image: nishanthr23/agent_task_service:v2
-        imagePullPolicy: Always
+      - name: postgres
+        image: postgres:15-alpine
         ports:
-        - containerPort: 8081
+        - containerPort: 5432
         env:
-        - name: DATABASE_URL
-          value: "postgresql://task_user:$(DATABASE_PASSWORD)@postgres-tasks:5432/tasks_db"
-        - name: DATABASE_PASSWORD
+        - name: POSTGRES_DB
+          value: tasks_db
+        - name: POSTGRES_USER
+          value: task_user
+        - name: POSTGRES_PASSWORD
           valueFrom:
             secretKeyRef:
               name: task-db-secret
               key: DATABASE_PASSWORD
-        - name: RABBITMQ_HOST
-          value: "rabbitmq"
-        - name: RABBITMQ_PORT
-          value: "5672"
-        - name: RABBITMQ_USER
-          valueFrom:
-            secretKeyRef:
-              name: rabbitmq-secret
-              key: RABBITMQ_USER
-        - name: RABBITMQ_PASSWORD
-          valueFrom:
-            secretKeyRef:
-              name: rabbitmq-secret
-              key: RABBITMQ_PASSWORD
-        - name: MINIO_ENDPOINT
-          value: "minio:9000"
-        - name: MINIO_ACCESS_KEY
-          valueFrom:
-            secretKeyRef:
-              name: minio-secret
-              key: MINIO_ACCESS_KEY
-        - name: MINIO_SECRET_KEY
-          valueFrom:
-            secretKeyRef:
-              name: minio-secret
-              key: MINIO_SECRET_KEY
-        - name: MINIO_BUCKET
-          value: "code-repos"
-        - name: PORT
-          value: "8081"
+        - name: PGDATA
+          value: /var/lib/postgresql/data/pgdata
+        volumeMounts:
+        - name: postgres-data
+          mountPath: /var/lib/postgresql/data
         resources:
           requests:
             memory: "256Mi"
@@ -68,15 +40,7 @@ spec:
           limits:
             memory: "512Mi"
             cpu: "500m"
-        livenessProbe:
-          httpGet:
-            path: /health
-            port: 8081
-          initialDelaySeconds: 30
-          periodSeconds: 10
-        readinessProbe:
-          httpGet:
-            path: /ready
-            port: 8081
-          initialDelaySeconds: 10
-          periodSeconds: 5
+      volumes:
+      - name: postgres-data
+        persistentVolumeClaim:
+          claimName: postgres-tasks-pvc  # ✅ CHANGED
