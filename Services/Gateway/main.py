@@ -86,27 +86,55 @@ jwt_verification_failures = Counter(
     ['reason']
 )
 
-# JWT Public Key Cache
+# JWT Public Key Cache with Key Rotation Support
 class PublicKeyCache:
-    """Cache for Auth service's public key"""
+    """
+    Cache for Auth service's public key(s) with rotation support
+    
+    Features:
+    - Periodic refresh from /jwks endpoint
+    - Supports multiple keys (for rotation)
+    - Thread-safe key storage
+    - Automatic retry on fetch failure
+    """
     
     def __init__(self):
-        self.public_key = None
+        self.keys = {}  # kid -> public_key
         self.last_fetch = None
         self.refresh_interval = 3600  # 1 hour
+        self.fetch_lock = asyncio.Lock()
     
-    async def get_public_key(self):
-        """Get public key, refresh if needed"""
+    async def get_public_key(self, kid: Optional[str] = None):
+        """
+        Get public key by Key ID (kid)
+        If kid is None, returns the first available key
+        """
+        # Check if refresh needed
         now = datetime.utcnow()
+        needs_refresh = (
+            not self.keys or
+            self.last_fetch is None or
+            (now - self.last_fetch).total_seconds() > self.refresh_interval
+        )
         
-        if self.public_key is None or \
-           (now - self.last_fetch).total_seconds() > self.refresh_interval:
-            await self._fetch_public_key()
+        if needs_refresh:
+            async with self.fetch_lock:
+                # Double-check after acquiring lock
+                if not self.keys or (now - self.last_fetch).total_seconds() > self.refresh_interval:
+                    await self._fetch_public_keys()
         
-        return self.public_key
+        # Return requested key or first available
+        if kid:
+            if kid not in self.keys:
+                logger.warning(f"Key ID {kid} not found, fetching fresh keys")
+                await self._fetch_public_keys()
+            return self.keys.get(kid)
+        else:
+            # Return first available key
+            return next(iter(self.keys.values())) if self.keys else None
     
-    async def _fetch_public_key(self):
-        """Fetch public key from Auth service /jwks endpoint"""
+    async def _fetch_public_keys(self):
+        """Fetch all public keys from Auth service /jwks endpoint"""
         try:
             async with httpx.AsyncClient() as client:
                 response = await client.get(
@@ -116,23 +144,34 @@ class PublicKeyCache:
                 response.raise_for_status()
                 
                 jwks = response.json()
-                pem = jwks['keys'][0]['pem']
                 
-                # Load public key
-                self.public_key = serialization.load_pem_public_key(
-                    pem.encode('utf-8'),
-                    backend=default_backend()
-                )
+                # Parse all keys
+                new_keys = {}
+                for key_data in jwks.get('keys', []):
+                    kid = key_data['kid']
+                    pem = key_data['pem']
+                    
+                    # Load public key
+                    public_key = serialization.load_pem_public_key(
+                        pem.encode('utf-8'),
+                        backend=default_backend()
+                    )
+                    
+                    new_keys[kid] = public_key
+                    logger.info(f"Loaded public key: {kid}")
                 
+                self.keys = new_keys
                 self.last_fetch = datetime.utcnow()
-                logger.info("Public key fetched from Auth service")
+                logger.info(f"✅ Fetched {len(new_keys)} public key(s) from Auth service")
                 
         except Exception as e:
-            logger.error(f"Failed to fetch public key: {e}")
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Auth service unavailable"
-            )
+            logger.error(f"❌ Failed to fetch public keys: {e}")
+            # If we have cached keys, continue using them
+            if not self.keys:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Auth service unavailable and no cached keys"
+                )
 
 public_key_cache = PublicKeyCache()
 
@@ -170,14 +209,26 @@ async def get_current_user(
 ) -> UserInfo:
     """
     Verify JWT token locally using public key
-    No calls to Auth service!
+    Supports key rotation via 'kid' header
     """
     token = credentials.credentials
     
     try:
         with jwt_verification_duration.time():
-            # Get public key
-            public_key = await public_key_cache.get_public_key()
+            # Decode header to get kid (key ID)
+            unverified_header = jwt.get_unverified_header(token)
+            kid = unverified_header.get('kid', None)
+            
+            # Get appropriate public key
+            public_key = await public_key_cache.get_public_key(kid)
+            
+            if not public_key:
+                jwt_verification_failures.labels(reason='key_not_found').inc()
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Signing key not found",
+                    headers={"WWW-Authenticate": "Bearer"}
+                )
             
             # Decode and verify token
             payload = jwt.decode(
@@ -262,20 +313,34 @@ async def track_requests(request: Request, call_next):
 # Health Endpoints
 @app.get('/health')
 async def health_check():
-    """Health check with Auth service connectivity"""
+    """Health check with Auth and Task Service connectivity"""
     try:
         async with httpx.AsyncClient() as client:
-            response = await client.get(
+            # Check Auth Service
+            auth_response = await client.get(
                 f'{AUTH_SERVICE_URL}/health',
                 timeout=2.0
             )
-            auth_healthy = response.status_code == 200
+            auth_healthy = auth_response.status_code == 200
+            
+            # Check Task Service
+            try:
+                task_response = await client.get(
+                    f'{TASK_SERVICE_URL}/health',
+                    timeout=2.0
+                )
+                task_healthy = task_response.status_code == 200
+            except:
+                task_healthy = False
+        
+        overall_status = 'healthy' if (auth_healthy and task_healthy) else 'degraded'
         
         return {
-            'status': 'healthy' if auth_healthy else 'degraded',
+            'status': overall_status,
             'service': 'gateway',
-            'version': '2.0.0',
+            'version': '2.1.0',
             'auth_service': 'up' if auth_healthy else 'down',
+            'task_service': 'up' if task_healthy else 'down',
             'timestamp': datetime.utcnow().isoformat()
         }
     except Exception as e:
@@ -382,6 +447,9 @@ async def login(
         )
 
 
+# Configuration for Task Service
+TASK_SERVICE_URL = os.getenv('TASK_SERVICE_URL', 'http://localhost:8081')
+
 # Protected Endpoints
 @app.post('/api/v1/analysis/submit')
 @limiter.limit("20/hour")
@@ -395,31 +463,99 @@ async def submit_analysis(
     Protected: Requires valid JWT
     Rate limited: 20 requests per hour
     
-    NOTE: Full implementation in Phase 2 with Task Service
+    Proxies request to Task Service which:
+    1. Creates task in database
+    2. Stores code in MinIO (if ZIP upload)
+    3. Publishes message to RabbitMQ
     """
-    data = await request.json()
-    
-    if 'repo_url' not in data:
+    try:
+        # Get form data (supports both JSON and multipart)
+        content_type = request.headers.get('content-type', '')
+        
+        if 'multipart/form-data' in content_type:
+            # File upload case
+            form = await request.form()
+            
+            # Prepare multipart data for Task Service
+            files = {}
+            data = {
+                'user_email': user.email,
+                'repo_type': form.get('repo_type', 'github')
+            }
+            
+            if 'file' in form:
+                file = form['file']
+                files['file'] = (file.filename, await file.read(), file.content_type)
+            
+            if 'repo_url' in form:
+                data['repo_url'] = form['repo_url']
+            
+            # Forward to Task Service
+            async with httpx.AsyncClient() as client:
+                response = await client.post(
+                    f'{TASK_SERVICE_URL}/api/v1/tasks',
+                    data=data,
+                    files=files if files else None,
+                    timeout=30.0
+                )
+        else:
+            # JSON case
+            json_data = await request.json()
+            
+            if 'repo_url' not in json_data:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="repo_url is required"
+                )
+            
+            # Forward to Task Service
+            async with httpx.AsyncClient() as client:
+                response = await client.post(
+                    f'{TASK_SERVICE_URL}/api/v1/tasks',
+                    data={
+                        'user_email': user.email,
+                        'repo_url': json_data['repo_url'],
+                        'repo_type': json_data.get('repo_type', 'github')
+                    },
+                    timeout=30.0
+                )
+        
+        if response.status_code in [200, 201]:
+            task_data = response.json()
+            
+            logger.info(f"Task created by {user.email}: {task_data.get('id')}")
+            
+            gateway_requests.labels(
+                method='POST',
+                endpoint='submit_analysis',
+                status='success'
+            ).inc()
+            
+            return {
+                'message': 'Analysis task created successfully',
+                'task_id': task_data['id'],
+                'status': task_data['status'],
+                'submitted_by': user.email,
+                'created_at': task_data['created_at']
+            }
+        else:
+            logger.error(f"Task Service error: {response.status_code} - {response.text}")
+            return JSONResponse(
+                status_code=response.status_code,
+                content={'error': 'Task creation failed', 'details': response.text}
+            )
+            
+    except httpx.RequestError as e:
+        logger.error(f"Failed to connect to Task Service: {e}")
+        gateway_requests.labels(
+            method='POST',
+            endpoint='submit_analysis',
+            status='error'
+        ).inc()
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="repo_url is required"
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Task Service unavailable"
         )
-    
-    logger.info(f"Analysis submitted by {user.email}: {data['repo_url']}")
-    
-    gateway_requests.labels(
-        method='POST',
-        endpoint='submit_analysis',
-        status='success'
-    ).inc()
-    
-    return {
-        'message': 'Analysis task created',
-        'task_id': 'placeholder-task-id',
-        'status': 'pending',
-        'submitted_by': user.email,
-        'note': 'Full implementation in Phase 2'
-    }
 
 
 @app.get('/api/v1/analysis/{task_id}')
@@ -428,16 +564,36 @@ async def get_analysis_status(
     user: UserInfo = Depends(get_current_user)
 ):
     """
-    Get analysis task status
+    Get analysis task status (proxied to Task Service)
     
     Protected: Requires valid JWT
     """
-    return {
-        'task_id': task_id,
-        'status': 'pending',
-        'progress': 0,
-        'note': 'Full implementation in Phase 2'
-    }
+    try:
+        async with httpx.AsyncClient() as client:
+            response = await client.get(
+                f'{TASK_SERVICE_URL}/api/v1/tasks/{task_id}',
+                timeout=10.0
+            )
+            
+            if response.status_code == 200:
+                return response.json()
+            elif response.status_code == 404:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Task not found"
+                )
+            else:
+                return JSONResponse(
+                    status_code=response.status_code,
+                    content=response.json()
+                )
+                
+    except httpx.RequestError as e:
+        logger.error(f"Task Service connection error: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Task Service unavailable"
+        )
 
 
 @app.get('/api/v1/analysis/{task_id}/report')
@@ -446,14 +602,52 @@ async def get_analysis_report(
     user: UserInfo = Depends(get_current_user)
 ):
     """
-    Download analysis report
+    Download analysis report (proxied to Task Service)
     
     Protected: Requires valid JWT
     """
-    return {
-        'task_id': task_id,
-        'message': 'Report endpoint - Implementation in Phase 2'
-    }
+    try:
+        async with httpx.AsyncClient() as client:
+            response = await client.get(
+                f'{TASK_SERVICE_URL}/api/v1/tasks/{task_id}',
+                timeout=10.0
+            )
+            
+            if response.status_code == 200:
+                task = response.json()
+                
+                # Check if task is completed
+                if task['status'] != 'completed':
+                    return {
+                        'task_id': task_id,
+                        'status': task['status'],
+                        'message': 'Report not ready yet. Task is still processing.'
+                    }
+                
+                # Return the result
+                return {
+                    'task_id': task_id,
+                    'status': 'completed',
+                    'report': task.get('result_summary', 'No report available'),
+                    'completed_at': task.get('completed_at')
+                }
+            elif response.status_code == 404:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Task not found"
+                )
+            else:
+                return JSONResponse(
+                    status_code=response.status_code,
+                    content=response.json()
+                )
+                
+    except httpx.RequestError as e:
+        logger.error(f"Task Service connection error: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Task Service unavailable"
+        )
 
 
 # Admin Endpoints
@@ -485,17 +679,32 @@ async def admin_stats(
 @app.on_event("startup")
 async def startup_event():
     """Initialize on startup"""
-    logger.info("Gateway v2.0 starting up")
+    logger.info("Gateway v2.1 starting up")
     logger.info(f"Auth Service URL: {AUTH_SERVICE_URL}")
+    logger.info(f"Task Service URL: {TASK_SERVICE_URL}")
     logger.info(f"JWT Algorithm: {JWT_ALGORITHM}")
     logger.info(f"Redis URL: {REDIS_URL}")
     
     # Fetch public key on startup
     try:
         await public_key_cache.get_public_key()
-        logger.info("Public key loaded successfully")
+        logger.info("✅ Public key loaded successfully")
     except Exception as e:
-        logger.error(f"Failed to load public key on startup: {e}")
+        logger.error(f"❌ Failed to load public key on startup: {e}")
+    
+    # Test Task Service connection
+    try:
+        async with httpx.AsyncClient() as client:
+            response = await client.get(
+                f'{TASK_SERVICE_URL}/health',
+                timeout=5.0
+            )
+            if response.status_code == 200:
+                logger.info("✅ Task Service connection successful")
+            else:
+                logger.warning(f"⚠️  Task Service responded with {response.status_code}")
+    except Exception as e:
+        logger.warning(f"⚠️  Task Service not available on startup: {e}")
 
 
 if __name__ == '__main__':

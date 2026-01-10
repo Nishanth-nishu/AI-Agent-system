@@ -19,7 +19,7 @@ spec:
     spec:
       containers:
       - name: task-service
-        image: your-dockerhub/task-service:v1.0
+        image: nishanthr23/agent_task_service:v2
         imagePullPolicy: Always
         ports:
         - containerPort: 8081

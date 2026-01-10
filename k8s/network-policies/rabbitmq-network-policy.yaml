@@ -1,0 +1,36 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: rabbitmq-network-policy
+  namespace: ai-agents
+spec:
+  podSelector:
+    matchLabels:
+      app: rabbitmq
+  policyTypes:
+  - Ingress
+  
+  # INGRESS: Who can access RabbitMQ
+  ingress:
+  # Allow from Task Service
+  - from:
+    - podSelector:
+        matchLabels:
+          app: task-service
+    ports:
+    - protocol: TCP
+      port: 5672
+  
+  # Allow from Orchestrator Agent (Phase 2B)
+  - from:
+    - podSelector:
+        matchLabels:
+          app: orchestrator
+    ports:
+    - protocol: TCP
+      port: 5672
+  
+  # Allow management UI access (for debugging)
+  - ports:
+    - protocol: TCP
+      port: 15672

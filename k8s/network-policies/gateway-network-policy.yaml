@@ -21,6 +21,11 @@ spec:
     - protocol: TCP
       port: 8080
   
+  # Allow from anywhere for testing (remove in production)
+  - ports:
+    - protocol: TCP
+      port: 8080
+  
   # EGRESS: What Gateway can access
   egress:
   # DNS
@@ -50,11 +55,11 @@ spec:
     - protocol: TCP
       port: 6379
   
-  # Future: Task Service (Phase 2)
-  # - to:
-  #   - podSelector:
-  #       matchLabels:
-  #         app: task-service
-  #   ports:
-  #   - protocol: TCP
-  #     port: 8081
+  # Task Service (Phase 2)
+  - to:
+    - podSelector:
+        matchLabels:
+          app: task-service
+    ports:
+    - protocol: TCP
+      port: 8081

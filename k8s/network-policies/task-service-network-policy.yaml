@@ -1,0 +1,61 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: task-service-network-policy
+  namespace: ai-agents
+spec:
+  podSelector:
+    matchLabels:
+      app: task-service
+  policyTypes:
+  - Ingress
+  - Egress
+  
+  # INGRESS: Who can access Task Service
+  ingress:
+  # Allow from Gateway
+  - from:
+    - podSelector:
+        matchLabels:
+          app: gateway
+    ports:
+    - protocol: TCP
+      port: 8081
+  
+  # EGRESS: What Task Service can access
+  egress:
+  # DNS
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          name: kube-system
+    ports:
+    - protocol: UDP
+      port: 53
+  
+  # PostgreSQL (tasks DB)
+  - to:
+    - podSelector:
+        matchLabels:
+          app: postgres-tasks
+    ports:
+    - protocol: TCP
+      port: 5432
+  
+  # RabbitMQ
+  - to:
+    - podSelector:
+        matchLabels:
+          app: rabbitmq
+    ports:
+    - protocol: TCP
+      port: 5672
+  
+  # MinIO
+  - to:
+    - podSelector:
+        matchLabels:
+          app: minio
+    ports:
+    - protocol: TCP
+      port: 9000
