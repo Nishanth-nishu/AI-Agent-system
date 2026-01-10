@@ -1,443 +1,510 @@
 """
-API Gateway Service - Entry point for all client requests
+API Gateway v2.0 - FastAPI with local JWT verification
 
-This service provides:
-- JWT authentication validation
-- Rate limiting per user/IP
-- Request routing to backend services
-- WebSocket support for real-time updates
-- Prometheus metrics collection
+FIXES APPLIED:
+- FastAPI (async, WebSocket-ready)
+- Local RS256 JWT verification (no /validate calls)
+- Public key fetched from Auth /jwks endpoint
+- Redis-based rate limiting
+- Async httpx for service calls
+- Proper dependency injection
+- WebSocket support ready
 """
 
 import os
 import jwt
-import json
-import asyncio
-from flask import Flask, request, jsonify, Response
-from flask_limiter import Limiter
-from flask_limiter.util import get_remote_address
-from prometheus_client import Counter, Histogram, Gauge, generate_latest, CONTENT_TYPE_LATEST
-import requests
-from functools import wraps
-import logging
 from datetime import datetime
+from typing import Optional, Dict
+from fastapi import FastAPI, Depends, HTTPException, status, Request, Response
+from fastapi.responses import JSONResponse
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from pydantic import BaseModel, EmailStr, Field
+from prometheus_client import Counter, Histogram, Gauge, generate_latest, CONTENT_TYPE_LATEST
+import httpx
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.util import get_remote_address
+from slowapi.errors import RateLimitExceeded
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.backends import default_backend
+import logging
+import asyncio
 
-# Configure logging
+# Logging
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
 logger = logging.getLogger(__name__)
 
-# Initialize Flask app
-app = Flask(__name__)
+# FastAPI app
+app = FastAPI(
+    title="AI Agent System Gateway",
+    version="2.0.0",
+    description="API Gateway with RS256 JWT verification"
+)
 
 # Configuration
-app.config['SECRET_KEY'] = os.getenv('SECRET_KEY', 'dev-secret-change-in-production')
 AUTH_SERVICE_URL = os.getenv('AUTH_SERVICE_URL', 'http://localhost:5000')
-MAX_REQUESTS_PER_MINUTE = int(os.getenv('MAX_REQUESTS_PER_MINUTE', '60'))
+REDIS_URL = os.getenv('REDIS_URL', 'redis://localhost:6379')
+JWT_ALGORITHM = 'RS256'
+JWT_ISSUER = 'auth.ai-agents'
+JWT_AUDIENCE = 'ai-agents'
 
-# Initialize rate limiter
+# Rate limiter (Redis-backed)
 limiter = Limiter(
-    app=app,
     key_func=get_remote_address,
-    default_limits=[f"{MAX_REQUESTS_PER_MINUTE} per minute"],
-    storage_uri="memory://"  # Use Redis in production: redis://redis:6379
+    storage_uri=REDIS_URL
 )
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+# Security
+security = HTTPBearer()
 
 # Prometheus Metrics
 gateway_requests = Counter(
     'gateway_requests_total',
-    'Total number of requests to gateway',
+    'Total requests',
     ['method', 'endpoint', 'status']
 )
 request_duration = Histogram(
     'gateway_request_duration_seconds',
-    'Request duration in seconds',
+    'Request duration',
     ['endpoint']
 )
-active_connections = Gauge(
-    'gateway_active_connections',
-    'Number of active connections'
+in_flight_requests = Gauge(
+    'gateway_in_flight_requests',
+    'Requests currently being processed'
 )
-auth_validation_duration = Histogram(
-    'gateway_auth_validation_duration_seconds',
-    'Auth service validation duration'
+jwt_verification_duration = Histogram(
+    'gateway_jwt_verification_seconds',
+    'JWT verification time'
 )
-rate_limit_exceeded = Counter(
-    'gateway_rate_limit_exceeded_total',
-    'Number of rate limit exceeded events',
-    ['endpoint']
+jwt_verification_failures = Counter(
+    'gateway_jwt_verification_failures_total',
+    'JWT verification failures',
+    ['reason']
 )
 
-
-# Middleware for authentication
-def require_auth(f):
-    """Decorator to require valid JWT token"""
-    @wraps(f)
-    def decorated_function(*args, **kwargs):
-        auth_header = request.headers.get('Authorization')
+# JWT Public Key Cache
+class PublicKeyCache:
+    """Cache for Auth service's public key"""
+    
+    def __init__(self):
+        self.public_key = None
+        self.last_fetch = None
+        self.refresh_interval = 3600  # 1 hour
+    
+    async def get_public_key(self):
+        """Get public key, refresh if needed"""
+        now = datetime.utcnow()
         
-        if not auth_header:
-            gateway_requests.labels(
-                method=request.method,
-                endpoint=request.endpoint,
-                status='unauthorized'
-            ).inc()
-            return jsonify({'error': 'Missing authorization header'}), 401
+        if self.public_key is None or \
+           (now - self.last_fetch).total_seconds() > self.refresh_interval:
+            await self._fetch_public_key()
         
+        return self.public_key
+    
+    async def _fetch_public_key(self):
+        """Fetch public key from Auth service /jwks endpoint"""
         try:
-            # Validate token with auth service
-            with auth_validation_duration.time():
-                response = requests.post(
-                    f'{AUTH_SERVICE_URL}/validate',
-                    headers={'Authorization': auth_header},
-                    timeout=5
+            async with httpx.AsyncClient() as client:
+                response = await client.get(
+                    f'{AUTH_SERVICE_URL}/jwks',
+                    timeout=5.0
                 )
-            
-            if response.status_code != 200:
-                gateway_requests.labels(
-                    method=request.method,
-                    endpoint=request.endpoint,
-                    status='unauthorized'
-                ).inc()
-                return jsonify({'error': 'Invalid or expired token'}), 401
-            
-            # Attach user info to request
-            request.user_info = response.json()
-            return f(*args, **kwargs)
-            
-        except requests.exceptions.RequestException as e:
-            logger.error(f"Auth service unreachable: {str(e)}")
-            gateway_requests.labels(
-                method=request.method,
-                endpoint=request.endpoint,
-                status='error'
-            ).inc()
-            return jsonify({'error': 'Authentication service unavailable'}), 503
-            
-    return decorated_function
+                response.raise_for_status()
+                
+                jwks = response.json()
+                pem = jwks['keys'][0]['pem']
+                
+                # Load public key
+                self.public_key = serialization.load_pem_public_key(
+                    pem.encode('utf-8'),
+                    backend=default_backend()
+                )
+                
+                self.last_fetch = datetime.utcnow()
+                logger.info("Public key fetched from Auth service")
+                
+        except Exception as e:
+            logger.error(f"Failed to fetch public key: {e}")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Auth service unavailable"
+            )
+
+public_key_cache = PublicKeyCache()
 
 
-def require_admin(f):
-    """Decorator to require admin role"""
-    @wraps(f)
-    @require_auth
-    def decorated_function(*args, **kwargs):
-        if not request.user_info.get('admin', False):
-            gateway_requests.labels(
-                method=request.method,
-                endpoint=request.endpoint,
-                status='forbidden'
-            ).inc()
-            return jsonify({'error': 'Admin access required'}), 403
-        return f(*args, **kwargs)
-    return decorated_function
+# Pydantic Models
+class UserCredentials(BaseModel):
+    email: EmailStr
+    password: str = Field(..., min_length=8)
 
 
-# Health and Monitoring Endpoints
-@app.route('/health', methods=['GET'])
-def health_check():
-    """Health check endpoint"""
+class UserRegistration(UserCredentials):
+    role: Optional[str] = Field('user', regex='^(user|admin)$')
+
+
+class TokenResponse(BaseModel):
+    token: str
+    token_type: str
+    expires_in: int
+    user: Dict
+
+
+class UserInfo(BaseModel):
+    """User information extracted from JWT"""
+    sub: str  # user_id
+    email: EmailStr
+    role: str
+    iss: str
+    aud: str
+    exp: int
+
+
+# Dependency: Verify JWT
+async def get_current_user(
+    credentials: HTTPAuthorizationCredentials = Depends(security)
+) -> UserInfo:
+    """
+    Verify JWT token locally using public key
+    No calls to Auth service!
+    """
+    token = credentials.credentials
+    
     try:
-        # Check auth service connectivity
-        response = requests.get(f'{AUTH_SERVICE_URL}/health', timeout=2)
-        auth_healthy = response.status_code == 200
+        with jwt_verification_duration.time():
+            # Get public key
+            public_key = await public_key_cache.get_public_key()
+            
+            # Decode and verify token
+            payload = jwt.decode(
+                token,
+                public_key,
+                algorithms=[JWT_ALGORITHM],
+                issuer=JWT_ISSUER,
+                audience=JWT_AUDIENCE,
+                options={
+                    'verify_signature': True,
+                    'verify_exp': True,
+                    'verify_nbf': True,
+                    'verify_iat': True,
+                    'verify_aud': True,
+                    'verify_iss': True
+                }
+            )
+            
+            return UserInfo(**payload)
+            
+    except jwt.ExpiredSignatureError:
+        jwt_verification_failures.labels(reason='expired').inc()
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token expired",
+            headers={"WWW-Authenticate": "Bearer"}
+        )
+    except jwt.InvalidTokenError as e:
+        jwt_verification_failures.labels(reason='invalid').inc()
+        logger.warning(f"Invalid token: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid token",
+            headers={"WWW-Authenticate": "Bearer"}
+        )
+    except Exception as e:
+        jwt_verification_failures.labels(reason='error').inc()
+        logger.error(f"JWT verification error: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Token verification failed"
+        )
+
+
+# Dependency: Require admin role
+async def require_admin(user: UserInfo = Depends(get_current_user)) -> UserInfo:
+    """Verify user has admin role"""
+    if user.role != 'admin':
+        gateway_requests.labels(
+            method='ANY',
+            endpoint='admin',
+            status='forbidden'
+        ).inc()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin access required"
+        )
+    return user
+
+
+# Middleware for metrics
+@app.middleware("http")
+async def track_requests(request: Request, call_next):
+    """Track request metrics"""
+    in_flight_requests.inc()
+    
+    try:
+        response = await call_next(request)
         
-        status = {
+        gateway_requests.labels(
+            method=request.method,
+            endpoint=request.url.path,
+            status=response.status_code
+        ).inc()
+        
+        return response
+        
+    finally:
+        in_flight_requests.dec()
+
+
+# Health Endpoints
+@app.get('/health')
+async def health_check():
+    """Health check with Auth service connectivity"""
+    try:
+        async with httpx.AsyncClient() as client:
+            response = await client.get(
+                f'{AUTH_SERVICE_URL}/health',
+                timeout=2.0
+            )
+            auth_healthy = response.status_code == 200
+        
+        return {
             'status': 'healthy' if auth_healthy else 'degraded',
             'service': 'gateway',
+            'version': '2.0.0',
             'auth_service': 'up' if auth_healthy else 'down',
             'timestamp': datetime.utcnow().isoformat()
         }
-        
-        return jsonify(status), 200 if auth_healthy else 503
-        
     except Exception as e:
-        logger.error(f"Health check failed: {str(e)}")
-        return jsonify({
-            'status': 'unhealthy',
-            'error': str(e)
-        }), 503
-
-
-@app.route('/ready', methods=['GET'])
-def readiness_check():
-    """Readiness check endpoint"""
-    return jsonify({'status': 'ready'}), 200
-
-
-@app.route('/metrics', methods=['GET'])
-def metrics():
-    """Prometheus metrics endpoint"""
-    return Response(generate_latest(), mimetype=CONTENT_TYPE_LATEST)
-
-
-# Authentication Endpoints (Proxy to Auth Service)
-@app.route('/api/v1/auth/register', methods=['POST'])
-@limiter.limit("5 per minute")  # Stricter limit for registration
-@request_duration.labels(endpoint='register').time()
-def register():
-    """
-    Proxy registration request to auth service
-    
-    Request Body:
-        {
-            "email": "user@example.com",
-            "password": "secure_password",
-            "role": "user"
-        }
-    """
-    try:
-        response = requests.post(
-            f'{AUTH_SERVICE_URL}/register',
-            json=request.get_json(),
-            timeout=10
+        logger.error(f"Health check failed: {e}")
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={'status': 'unhealthy', 'error': str(e)}
         )
-        
-        gateway_requests.labels(
-            method='POST',
-            endpoint='register',
-            status=response.status_code
-        ).inc()
-        
-        return jsonify(response.json()), response.status_code
-        
-    except requests.exceptions.RequestException as e:
-        logger.error(f"Registration proxy error: {str(e)}")
-        gateway_requests.labels(
-            method='POST',
-            endpoint='register',
-            status='error'
-        ).inc()
-        return jsonify({'error': 'Service unavailable'}), 503
 
 
-@app.route('/api/v1/auth/login', methods=['POST'])
-@limiter.limit("10 per minute")  # Prevent brute force
-@request_duration.labels(endpoint='login').time()
-def login():
+@app.get('/ready')
+async def readiness_check():
+    """Readiness check"""
+    return {'status': 'ready'}
+
+
+@app.get('/metrics')
+async def metrics():
+    """Prometheus metrics"""
+    return Response(
+        content=generate_latest(),
+        media_type=CONTENT_TYPE_LATEST
+    )
+
+
+# Authentication Endpoints (Proxy to Auth)
+@app.post('/api/v1/auth/register', response_model=Dict, status_code=201)
+@limiter.limit("5/minute")
+async def register(
+    request: Request,
+    user_data: UserRegistration
+):
     """
-    Proxy login request to auth service
+    Register new user (proxied to Auth service)
     
-    Request Body:
-        {
-            "email": "user@example.com",
-            "password": "secure_password"
-        }
-    
-    Returns JWT token on success
+    Rate limited: 5 requests per minute
     """
     try:
-        # Support both JSON and Basic Auth
-        if request.authorization:
-            auth = (request.authorization.username, request.authorization.password)
-            response = requests.post(
-                f'{AUTH_SERVICE_URL}/login',
-                auth=auth,
-                timeout=10
+        async with httpx.AsyncClient() as client:
+            response = await client.post(
+                f'{AUTH_SERVICE_URL}/register',
+                json=user_data.dict(),
+                timeout=10.0
             )
-        else:
-            response = requests.post(
-                f'{AUTH_SERVICE_URL}/login',
-                json=request.get_json(),
-                timeout=10
-            )
-        
-        gateway_requests.labels(
-            method='POST',
-            endpoint='login',
-            status=response.status_code
-        ).inc()
-        
-        return jsonify(response.json()), response.status_code
-        
-    except requests.exceptions.RequestException as e:
-        logger.error(f"Login proxy error: {str(e)}")
-        gateway_requests.labels(
-            method='POST',
-            endpoint='login',
-            status='error'
-        ).inc()
-        return jsonify({'error': 'Service unavailable'}), 503
+            
+            if response.status_code == 201:
+                gateway_requests.labels(
+                    method='POST',
+                    endpoint='register',
+                    status='success'
+                ).inc()
+                return response.json()
+            else:
+                return JSONResponse(
+                    status_code=response.status_code,
+                    content=response.json()
+                )
+                
+    except httpx.RequestError as e:
+        logger.error(f"Registration proxy error: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Auth service unavailable"
+        )
 
 
-# Analysis Task Endpoints (Will integrate with Task Service in Phase 2)
-@app.route('/api/v1/analysis/submit', methods=['POST'])
-@require_auth
-@limiter.limit("20 per hour")  # Limit analysis submissions
-@request_duration.labels(endpoint='submit_analysis').time()
-def submit_analysis():
+@app.post('/api/v1/auth/login', response_model=TokenResponse)
+@limiter.limit("10/minute")
+async def login(
+    request: Request,
+    credentials: UserCredentials
+):
     """
-    Submit code for analysis
+    Login user (proxied to Auth service)
     
-    This endpoint will be fully implemented in Phase 2 when we add:
-    - Task Service integration
-    - RabbitMQ message publishing
-    - File upload handling
-    
-    For now, returns a placeholder response
+    Rate limited: 10 requests per minute to prevent brute force
     """
     try:
-        data = request.get_json()
-        
-        if not data or 'repo_url' not in data:
-            gateway_requests.labels(
-                method='POST',
-                endpoint='submit_analysis',
-                status='invalid_input'
-            ).inc()
-            return jsonify({'error': 'repo_url is required'}), 400
-        
-        # Placeholder response (will be replaced in Phase 2)
-        task_id = "placeholder-task-id"
-        
-        logger.info(f"Analysis submitted by {request.user_info['email']}: {data['repo_url']}")
-        
-        gateway_requests.labels(
-            method='POST',
-            endpoint='submit_analysis',
-            status='success'
-        ).inc()
-        
-        return jsonify({
-            'message': 'Analysis task created',
-            'task_id': task_id,
-            'status': 'pending',
-            'note': 'Full implementation coming in Phase 2'
-        }), 202
-        
-    except Exception as e:
-        logger.error(f"Submit analysis error: {str(e)}")
-        gateway_requests.labels(
-            method='POST',
-            endpoint='submit_analysis',
-            status='error'
-        ).inc()
-        return jsonify({'error': 'Internal server error'}), 500
+        async with httpx.AsyncClient() as client:
+            response = await client.post(
+                f'{AUTH_SERVICE_URL}/login',
+                json=credentials.dict(),
+                timeout=10.0
+            )
+            
+            if response.status_code == 200:
+                gateway_requests.labels(
+                    method='POST',
+                    endpoint='login',
+                    status='success'
+                ).inc()
+                return response.json()
+            else:
+                return JSONResponse(
+                    status_code=response.status_code,
+                    content=response.json()
+                )
+                
+    except httpx.RequestError as e:
+        logger.error(f"Login proxy error: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Auth service unavailable"
+        )
 
 
-@app.route('/api/v1/analysis/<task_id>', methods=['GET'])
-@require_auth
-@request_duration.labels(endpoint='get_analysis').time()
-def get_analysis(task_id):
+# Protected Endpoints
+@app.post('/api/v1/analysis/submit')
+@limiter.limit("20/hour")
+async def submit_analysis(
+    request: Request,
+    user: UserInfo = Depends(get_current_user)
+):
+    """
+    Submit code analysis request
+    
+    Protected: Requires valid JWT
+    Rate limited: 20 requests per hour
+    
+    NOTE: Full implementation in Phase 2 with Task Service
+    """
+    data = await request.json()
+    
+    if 'repo_url' not in data:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="repo_url is required"
+        )
+    
+    logger.info(f"Analysis submitted by {user.email}: {data['repo_url']}")
+    
+    gateway_requests.labels(
+        method='POST',
+        endpoint='submit_analysis',
+        status='success'
+    ).inc()
+    
+    return {
+        'message': 'Analysis task created',
+        'task_id': 'placeholder-task-id',
+        'status': 'pending',
+        'submitted_by': user.email,
+        'note': 'Full implementation in Phase 2'
+    }
+
+
+@app.get('/api/v1/analysis/{task_id}')
+async def get_analysis_status(
+    task_id: str,
+    user: UserInfo = Depends(get_current_user)
+):
     """
     Get analysis task status
     
-    Placeholder for Phase 2 implementation
+    Protected: Requires valid JWT
     """
-    gateway_requests.labels(
-        method='GET',
-        endpoint='get_analysis',
-        status='success'
-    ).inc()
-    
-    return jsonify({
+    return {
         'task_id': task_id,
         'status': 'pending',
         'progress': 0,
-        'note': 'Full implementation coming in Phase 2'
-    }), 200
+        'note': 'Full implementation in Phase 2'
+    }
 
 
-@app.route('/api/v1/analysis/<task_id>/report', methods=['GET'])
-@require_auth
-@request_duration.labels(endpoint='get_report').time()
-def get_report(task_id):
+@app.get('/api/v1/analysis/{task_id}/report')
+async def get_analysis_report(
+    task_id: str,
+    user: UserInfo = Depends(get_current_user)
+):
     """
     Download analysis report
     
-    Placeholder for Phase 2 implementation
+    Protected: Requires valid JWT
     """
-    gateway_requests.labels(
-        method='GET',
-        endpoint='get_report',
-        status='success'
-    ).inc()
-    
-    return jsonify({
+    return {
         'task_id': task_id,
-        'message': 'Report endpoint - Implementation coming in Phase 2'
-    }), 200
+        'message': 'Report endpoint - Implementation in Phase 2'
+    }
 
 
 # Admin Endpoints
-@app.route('/api/v1/admin/stats', methods=['GET'])
-@require_admin
-@request_duration.labels(endpoint='admin_stats').time()
-def admin_stats():
-    """Get system statistics (admin only)"""
+@app.get('/api/v1/admin/stats')
+async def admin_stats(
+    user: UserInfo = Depends(require_admin)
+):
+    """
+    Get system statistics
+    
+    Protected: Admin only
+    """
+    gateway_requests.labels(
+        method='GET',
+        endpoint='admin_stats',
+        status='success'
+    ).inc()
+    
+    return {
+        'total_users': 0,
+        'active_tasks': 0,
+        'completed_tasks': 0,
+        'system_health': 'healthy',
+        'admin': user.email
+    }
+
+
+# Startup event
+@app.on_event("startup")
+async def startup_event():
+    """Initialize on startup"""
+    logger.info("Gateway v2.0 starting up")
+    logger.info(f"Auth Service URL: {AUTH_SERVICE_URL}")
+    logger.info(f"JWT Algorithm: {JWT_ALGORITHM}")
+    logger.info(f"Redis URL: {REDIS_URL}")
+    
+    # Fetch public key on startup
     try:
-        # Placeholder stats (will be real metrics in production)
-        stats = {
-            'total_users': 0,
-            'active_tasks': 0,
-            'completed_tasks': 0,
-            'system_health': 'healthy'
-        }
-        
-        gateway_requests.labels(
-            method='GET',
-            endpoint='admin_stats',
-            status='success'
-        ).inc()
-        
-        return jsonify(stats), 200
-        
+        await public_key_cache.get_public_key()
+        logger.info("Public key loaded successfully")
     except Exception as e:
-        logger.error(f"Admin stats error: {str(e)}")
-        return jsonify({'error': 'Internal server error'}), 500
-
-
-# Error Handlers
-@app.errorhandler(404)
-def not_found(e):
-    gateway_requests.labels(
-        method=request.method,
-        endpoint='not_found',
-        status='404'
-    ).inc()
-    return jsonify({'error': 'Endpoint not found'}), 404
-
-
-@app.errorhandler(500)
-def internal_error(e):
-    logger.error(f"Internal error: {str(e)}")
-    gateway_requests.labels(
-        method=request.method,
-        endpoint=request.endpoint,
-        status='500'
-    ).inc()
-    return jsonify({'error': 'Internal server error'}), 500
-
-
-@app.errorhandler(429)
-def ratelimit_handler(e):
-    logger.warning(f"Rate limit exceeded: {get_remote_address()}")
-    rate_limit_exceeded.labels(endpoint=request.endpoint).inc()
-    return jsonify({
-        'error': 'Rate limit exceeded',
-        'message': str(e.description)
-    }), 429
-
-
-# Request/Response Logging
-@app.before_request
-def before_request():
-    """Log incoming requests"""
-    active_connections.inc()
-    logger.info(f"{request.method} {request.path} from {get_remote_address()}")
-
-
-@app.after_request
-def after_request(response):
-    """Log outgoing responses"""
-    active_connections.dec()
-    logger.info(f"{request.method} {request.path} -> {response.status_code}")
-    return response
+        logger.error(f"Failed to load public key on startup: {e}")
 
 
 if __name__ == '__main__':
+    import uvicorn
     port = int(os.getenv('PORT', 8080))
-    logger.info(f"Starting API Gateway on port {port}")
-    app.run(host='0.0.0.0', port=port, debug=os.getenv('DEBUG', 'False').lower() == 'true')
+    uvicorn.run(
+        "main:app",
+        host="0.0.0.0",
+        port=port,
+        log_level="info",
+        access_log=True
+    )
